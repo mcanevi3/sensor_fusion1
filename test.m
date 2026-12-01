@@ -71,9 +71,10 @@ v_robot=zeros(size(t));
 yaw_robot=zeros(size(t));
 yaw_robot_clamped=zeros(size(t));
 turn_robot=zeros(size(t));
-
+distance_traveled=zeros(size(t));
 %% kalman params
 sigma_a=1/2;
+sigma_a=5;
 
 q = 2*pi/counts_per_rev;
 R  = q^2/12;
@@ -164,6 +165,8 @@ for i=1:length(t)
 
         x_robot(i)=x_robot(i-1)+tau*vx_robot(i);
         y_robot(i)=y_robot(i-1)+tau*vy_robot(i);
+
+        distance_traveled(i)=distance_traveled(i-1)+tau*v_robot(i);
     end
 end
 plot(t,left_v,'r','LineWidth',2,'DisplayName','left v');
@@ -175,9 +178,16 @@ plot(t,turn_robot,'m','LineWidth',2,'DisplayName','turn');
 exportgraphics(gcf,"img/robot data.png",'BackgroundColor','current');
 
 figure(2);clf;hold on;grid on;title("Robot on the Map");
+axis("equal");
 plot(truth.x,truth.y,'w','LineWidth',2);
 plot(x_robot,y_robot,'m','LineWidth',2);
+xticks(-2:0.2:2); yticks(-2:0.2:2);
+xlim([-2,2]);ylim([-2,2]);
 exportgraphics(gcf,"img/robot on the map.png",'BackgroundColor','current');
+
+err_radius=abs((x_robot(end)-truth.x(end))+(y_robot(end)-truth.y(end))*1j);
+disp("Position error distance:"+string(err_radius*1e3)+" mm");
+disp("Distance traveled:"+string(distance_traveled(end))+" m");
 % %kalman verification
 % plot(truth.t,truth.w_wheel(:,1),'w','LineWidth',2,'DisplayName','left true');
 % plot(t,left_w,'b','LineWidth',2,'DisplayName','left sensor');
