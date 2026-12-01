@@ -181,8 +181,8 @@ figure(2);clf;hold on;grid on;title("Robot on the Map");
 axis("equal");
 plot(truth.x,truth.y,'w','LineWidth',2);
 plot(x_robot,y_robot,'m','LineWidth',2);
-xticks(-2:0.2:2); yticks(-2:0.2:2);
-xlim([-2,2]);ylim([-2,2]);
+xticks(-0.2:0.2:3.2); yticks(-0.2:0.2:3.2);
+xlim([-0.2,3.2]);ylim([-0.2,3.2]);
 exportgraphics(gcf,"img/robot on the map.png",'BackgroundColor','current');
 
 err_radius=abs((x_robot(end)-truth.x(end))+(y_robot(end)-truth.y(end))*1j);

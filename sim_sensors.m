@@ -1,6 +1,11 @@
 %% sim_sensors.m - Simple sensor-data simulator for the robot vacuum
 %
-% Step 1: simulate what the robot REALLY does (two DC motors + differential drive)
+% Step 1: simulate what the robot REALLY does (two DC motors + differential drive).
+%         A simple closed-loop driver (wheel-speed PI + path following) drives
+%         one counter-clockwise lap of a 3 m x 2 m rectangle in a ~4 m x 3 m
+%         room: start at the origin facing +x, end at the origin facing +x.
+%         The driver uses the TRUE state (perfect navigation) so the robot
+%         really returns to the start; the sensors below do not know that.
 % Step 2: generate what each sensor would REPORT about it:
 %           - 2x quadrature encoders  (JGB37-520, counted by ESP32 PCNT)
 %           - 2x Hall current sensors (ACS712-05B -> divider -> ESP32 ADC)
@@ -16,7 +21,7 @@ rng(1);                         % fixed seed -> same noise every run
 %% ===================== 1. PARAMETERS (assumed) ==========================
 % --- Simulation ---
 dt   = 1e-3;                    % physics step [s] (1 kHz)
-T    = 20;                      % duration [s]
+T    = 65;                      % duration [s] (lap takes ~55 s, then standstill)
 
 % --- Battery / driver (TB6612FNG) ---
 Vbat = 11.1;                    % 3S Li-ion nominal [V]
@@ -41,17 +46,22 @@ Iz   = 0.5*m*0.15^2;            % yaw inertia, 30 cm disc [kg m^2]
 crr  = 0.02;                    % rolling resistance coefficient
 g    = 9.81;                    % [m/s^2]
 
-% --- Scenario: motor voltages (open loop, no controller yet) ---
-%       t_start  V_left  V_right     what happens
-scen = [   0       0       0         % standing still -> shows sensor offsets
-           1       8       8         % accelerate, drive straight
-           5       5       9         % arc to the left
-           8      -6       6         % spin in place
-          10      10      10         % faster straight
-          15       0       0  ];     % brake (driver short-brake) and stop
-t_obst = [13 15];               % robot pushes against an obstacle (stall)
-b_obst = 2000;                  % obstacle modeled as strong damping [N s/m]
-t_fan  = [0.5 18];              % blower fan + brush running (vibration)
+% --- Scenario: one rectangular lap in a room (counter-clockwise = left turns) ---
+% Room ~4 m x 3 m, track 3 m x 2 m, 0.5 m away from the walls.
+track   = [0 0; 3 0; 3 2; 0 2; 0 0];   % corners [m], driven in this order
+t_start = 1.0;                  % stand still first -> sensor offsets, gyro bias
+v_max   = 0.25;                 % cruise speed [m/s] (robot vacuums ~0.2-0.3 m/s)
+a_max   = 0.4;                  % linear accel/decel limit [m/s^2]
+w_max   = deg2rad(90);          % turn-in-place rate [rad/s]
+al_max  = deg2rad(360);         % angular accel limit [rad/s^2]
+f_ctrl  = 100;                  % controller rate [Hz] (ESP32 control loop)
+Kp_w    = 3.0;                  % wheel-speed PI, P gain [V/(rad/s)]
+Ki_w    = 20;                   % wheel-speed PI, I gain [V/rad]
+k_head  = 4.0;                  % heading correction on straights [1/s]
+k_ct    = 8.0;                  % cross-track correction on straights [rad/(m s)]
+t_obst  = [];                   % optional stall window, e.g. [20 22]; [] = none
+b_obst  = 2000;                 % obstacle modeled as strong damping [N s/m]
+t_fan   = [0.5 T-1];            % blower fan + brush running (vibration)
 
 % --- Encoder ---
 f_enc   = 100;                  % speed computed every 10 ms (control loop)
@@ -100,14 +110,69 @@ wdw = zeros(n,2);                      % wheel angular acceleration [rad/s^2]
 i_m = zeros(n,2);  Vm  = zeros(n,2);   % motor current [A], voltage [V]
 x = zeros(n,1);  y = x;  th = x;       % position [m], heading [rad]
 
+% --- Motion plan: straight, turn, straight, turn, ... ---
+% plan rows: [type x0 y0 x1 y1 heading]   type 1 = straight, 2 = turn in place
+seg  = diff(track);  nseg = size(seg,1);
+hdg  = unwrap(atan2(seg(:,2), seg(:,1)));          % segment headings, continuous
+hdg_end = hdg(end) + mod(hdg(1) - hdg(end) + pi, 2*pi) - pi;  % face start heading
+plan = zeros(2*nseg, 6);
+for s = 1:nseg
+    plan(2*s-1,:) = [1 track(s,:) track(s+1,:) hdg(s)];
+    if s < nseg, plan(2*s,:) = [2 0 0 0 0 hdg(s+1)];
+    else,        plan(2*s,:) = [2 0 0 0 0 hdg_end];
+    end
+end
+n_ctrl = round(1/(f_ctrl*dt));                     % physics steps per control step
+ph = 1;  vc = 0;  wc = 0;                          % plan phase, rate-limited commands
+integ = [0 0];  Vhold = [0 0];  t_done = NaN;
+
 for k = 1:n
-    Vm(k,:) = scen(find(scen(:,1) <= t(k), 1, 'last'), 2:3);
-    Vm(k,:) = max(min(Vm(k,:), Vbat), -Vbat);
     w   = ww(k,:)';
+    vk  = r*mean(w);
+
+    % ---------- driver (runs at f_ctrl, voltage held in between) ----------
+    if mod(k-1, n_ctrl) == 0
+        v_ref = 0;  w_ref = 0;
+        if t(k) >= t_start && ph <= size(plan,1)
+            if plan(ph,1) == 1                     % straight segment
+                P0 = plan(ph,2:3);  P1 = plan(ph,4:5);  psi = plan(ph,6);
+                u  = [cos(psi) sin(psi)];
+                p  = [x(k) y(k)];
+                d_rem = (P1 - p)*u';               % distance left along the line
+                e_ct  = u(1)*(p(2)-P0(2)) - u(2)*(p(1)-P0(1));  % >0: left of line
+                % braking profile (70 % of the limit, linear near the goal)
+                v_ref = sign(d_rem)*min([v_max, sqrt(1.4*a_max*abs(d_rem)), 5*abs(d_rem)]);
+                w_ref = -k_head*(th(k)-psi) - k_ct*e_ct*vc/v_max;
+                if abs(d_rem) < 1e-3 && abs(vk) < 2e-3, ph = ph + 1; end
+            else                                   % turn in place
+                e_th  = plan(ph,6) - th(k);
+                w_ref = sign(e_th)*min([w_max, sqrt(1.4*al_max*abs(e_th)), 5*abs(e_th)]);
+                wzk   = r*(w(2)-w(1))/W;
+                if abs(e_th) < deg2rad(0.2) && abs(wzk) < deg2rad(0.5), ph = ph + 1; end
+            end
+            if ph > size(plan,1), t_done = t(k); end
+        end
+        Tc = n_ctrl*dt;                            % accel limits on the commands
+        vc = vc + max(min(v_ref - vc, a_max*Tc),  -a_max*Tc);
+        wc = wc + max(min(w_ref - wc, al_max*Tc), -al_max*Tc);
+        if t(k) < t_start || (ph > size(plan,1) && abs(vc) < 1e-6 && abs(wc) < 1e-6)
+            Vhold = [0 0];  integ = [0 0];         % motors off (short brake)
+        else
+            w_set = [(vc - wc*W/2)/r, (vc + wc*W/2)/r];   % wheel speed set-points
+            err   = w_set - w';
+            integ = integ + err*Tc;
+            Vff   = Ke*N*w_set;                    % back-EMF feed-forward
+            Vu    = Vff + Kp_w*err + Ki_w*integ;
+            sat   = abs(Vu) > Vbat;
+            integ(sat) = integ(sat) - err(sat)*Tc; % anti-windup
+            Vhold = max(min(Vu, Vbat), -Vbat);
+        end
+    end
+    Vm(k,:) = Vhold;
+
     i   = (Vm(k,:)' - Ke*N*w)/R;       % L/R ~0.2 ms << dt -> quasi-static current
     tau = N*(eta*Kt*i - Tfm*tanh(N*w/5)) - crr*m*g/2*r*tanh(w/0.5);
-    vk  = r*mean(w);
-    if t(k) >= t_obst(1) && t(k) < t_obst(2)
+    if ~isempty(t_obst) && t(k) >= t_obst(1) && t(k) < t_obst(2)
         tau = tau - b_obst*max(vk,0)*r/2;          % obstacle pushes back
     end
     wd = M\tau;
@@ -175,6 +240,12 @@ meas.imu = struct('t',t(idx), 'acc',acc, 'gyro_z',gyr);
 save('sim_data.mat', 'truth', 'meas');
 
 %% ===================== 4. SUMMARY ======================================
+if isnan(t_done)
+    warning('Lap not finished within T = %g s - increase T.', T);
+else
+    fprintf('Lap finished at t = %.1f s, distance %.2f m, end pose: x %.1f mm, y %.1f mm, yaw %.2f deg\n', ...
+            t_done, sum(abs(v))*dt, 1e3*x(end), 1e3*y(end), rad2deg(th(end)));
+end
 fprintf('Encoder: %d counts/wheel rev -> speed resolution %.3f rad/s (%.1f mm/s) at %d Hz\n', ...
         CPR, 2*pi/CPR*f_enc, 2*pi/CPR*f_enc*r*1e3, f_enc);
 fprintf('Current: 1 ADC LSB = %.1f mA, zero-current error L/R = %.0f / %.0f mA\n', ...
@@ -191,8 +262,9 @@ subplot(2,2,2); plot(t,v, t,wz); shade(t_obst); grid on
 title('Robot speed and yaw rate'); legend('v [m/s]','\omega_z [rad/s]')
 subplot(2,2,3); plot(t,i_m); shade(t_obst); grid on
 title('Motor currents (true)'); ylabel('A'); xlabel('t [s]'); legend('left','right')
-subplot(2,2,4); plot(x,y,'LineWidth',1.5); axis equal; grid on
-title('Path'); xlabel('x [m]'); ylabel('y [m]')
+subplot(2,2,4); plot(track(:,1),track(:,2),'k--'); hold on
+plot(x,y,'LineWidth',1.5); axis equal; grid on
+title('Path'); xlabel('x [m]'); ylabel('y [m]'); legend('planned','true')
 
 figure('Name','2 Encoders','Position',[80 60 1100 700]);
 subplot(2,1,1); plot(t,ww(:,2),'k','LineWidth',1.2); hold on
@@ -217,11 +289,12 @@ for j = 1:3
     plot(t, f_b(:,j), 'k','LineWidth',1.2); shade(t_obst); grid on; ylabel(lbl{j})
 end
 subplot(4,1,1); ylim([-3 2]); legend('measured','true')
-title('MPU6050 (200 Hz): measured vs true  (a_x clipped: obstacle impact reaches ~ -12 m/s^2)')
+title('MPU6050 (200 Hz): measured vs true')
 subplot(4,1,4); plot(meas.imu.t, rad2deg(gyr), 'Color',[0.6 0.75 1]); hold on
 plot(t, rad2deg(wz), 'k','LineWidth',1.2); shade(t_obst); grid on
 ylabel('\omega_z [deg/s]'); xlabel('t [s]')
 
-function shade(tw)   % mark the obstacle/stall window
+function shade(tw)   % mark the obstacle/stall window (if any)
+    if isempty(tw), return; end
     xregion(tw(1), tw(2), 'FaceColor',[1 0.4 0.4], 'FaceAlpha',0.12);
 end
