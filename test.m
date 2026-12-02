@@ -188,6 +188,10 @@ exportgraphics(gcf,"img/robot on the map.png",'BackgroundColor','current');
 err_radius=abs((x_robot(end)-truth.x(end))+(y_robot(end)-truth.y(end))*1j);
 disp("Position error distance:"+string(err_radius*1e3)+" mm");
 disp("Distance traveled:"+string(distance_traveled(end))+" m");
+
+figure(3);clf;hold on;grid on;legend("show");
+stairs(t,counts(:,1),'r','LineWidth',2,'DisplayName','left count');
+stairs(t,counts(:,2),'b','LineWidth',2,'DisplayName','right count');
 % %kalman verification
 % plot(truth.t,truth.w_wheel(:,1),'w','LineWidth',2,'DisplayName','left true');
 % plot(t,left_w,'b','LineWidth',2,'DisplayName','left sensor');
