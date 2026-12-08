@@ -74,7 +74,7 @@ turn_robot=zeros(size(t));
 distance_traveled=zeros(size(t));
 %% kalman params
 sigma_a=1/2;
-sigma_a=5;
+% sigma_a=5;
 
 q = 2*pi/counts_per_rev;
 R  = q^2/12;
@@ -189,14 +189,19 @@ err_radius=abs((x_robot(end)-truth.x(end))+(y_robot(end)-truth.y(end))*1j);
 disp("Position error distance:"+string(err_radius*1e3)+" mm");
 disp("Distance traveled:"+string(distance_traveled(end))+" m");
 
-figure(3);clf;hold on;grid on;legend("show");
+figure(3);clf;hold on;grid on;legend("show");title("Counts");
 stairs(t,counts(:,1),'r','LineWidth',2,'DisplayName','left count');
 stairs(t,counts(:,2),'b','LineWidth',2,'DisplayName','right count');
-% %kalman verification
-% plot(truth.t,truth.w_wheel(:,1),'w','LineWidth',2,'DisplayName','left true');
-% plot(t,left_w,'b','LineWidth',2,'DisplayName','left sensor');
-% plot(t,left_w_kalman,'m','LineWidth',2,'DisplayName','left kalman');
 
-% plot(truth.t,truth.w_wheel(:,2),'w','LineWidth',2,'DisplayName','right true');
-% plot(t,right_w,'b','LineWidth',2,'DisplayName','right sensor');
-% plot(t,right_w_kalman,'m','LineWidth',2,'DisplayName','right kalman');
+
+figure(4);clf;hold on;grid on;legend("show");
+%kalman verification
+subplot(1,2,1);cla;hold on;grid on;legend("show");title("Kalman w estimation(left)");
+plot(truth.t,truth.w_wheel(:,1),'w','LineWidth',2,'DisplayName','left true');
+plot(t,left_w,'b','LineWidth',2,'DisplayName','left sensor');
+plot(t,left_w_kalman,'m','LineWidth',2,'DisplayName','left kalman');
+
+subplot(1,2,2);cla;hold on;grid on;legend("show");title("Kalman w estimation(right)");
+plot(truth.t,truth.w_wheel(:,2),'w','LineWidth',2,'DisplayName','right true');
+plot(t,right_w,'b','LineWidth',2,'DisplayName','right sensor');
+plot(t,right_w_kalman,'m','LineWidth',2,'DisplayName','right kalman');
